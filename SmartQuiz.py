@@ -97,7 +97,7 @@ BANK_SOAL = {
 
 
 # =====================================================
-# DATABASE
+# DATABASE & PENANGANAN KESALAHAN
 # =====================================================
 
 def koneksi_db():
@@ -105,41 +105,47 @@ def koneksi_db():
 
 
 def inisialisasi_database():
-    with koneksi_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                salt TEXT NOT NULL,
-                password_hash TEXT NOT NULL
-            )
-        """)
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS hasil_kuis (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                materi TEXT NOT NULL,
-                skor INTEGER NOT NULL,
-                benar INTEGER NOT NULL,
-                total INTEGER NOT NULL,
-                tanggal TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id)
-            )
-        """)
-
-        kolom = [
-            baris[1]
-            for baris in conn.execute(
-                "PRAGMA table_info(hasil_kuis)"
-            ).fetchall()
-        ]
-
-        if "tingkat_kesulitan" not in kolom:
+    try:
+        with koneksi_db() as conn:
             conn.execute("""
-                ALTER TABLE hasil_kuis
-                ADD COLUMN tingkat_kesulitan TEXT NOT NULL DEFAULT 'Mudah'
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    salt TEXT NOT NULL,
+                    password_hash TEXT NOT NULL
+                )
             """)
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS hasil_kuis (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    materi TEXT NOT NULL,
+                    skor INTEGER NOT NULL,
+                    benar INTEGER NOT NULL,
+                    total INTEGER NOT NULL,
+                    tanggal TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(id)
+                )
+            """)
+
+            kolom = [
+                baris[1]
+                for baris in conn.execute(
+                    "PRAGMA table_info(hasil_kuis)"
+                ).fetchall()
+            ]
+
+            if "tingkat_kesulitan" not in kolom:
+                conn.execute("""
+                    ALTER TABLE hasil_kuis
+                    ADD COLUMN tingkat_kesulitan TEXT NOT NULL DEFAULT 'Mudah'
+                """)
+    except sqlite3.Error as err:
+        messagebox.showerror(
+            "Kesalahan Database",
+            f"Gagal menginisialisasi database:\n{err}"
+        )
 
 
 def buat_hash(password, salt):
@@ -154,8 +160,14 @@ def buat_hash(password, salt):
 def daftar_user(username, password):
     username = username.strip()
 
-    if len(username) < 3:
-        return False, "Username minimal 3 karakter."
+    if not username or not password:
+        return False, "Username dan password wajib diisi."
+
+    if " " in username:
+        return False, "Username tidak boleh mengandung spasi."
+
+    if len(username) < 3 or len(username) > 20:
+        return False, "Panjang username harus 3 sampai 20 karakter."
 
     if len(password) < 6:
         return False, "Password minimal 6 karakter."
@@ -170,47 +182,62 @@ def daftar_user(username, password):
                 "VALUES (?, ?, ?)",
                 (username, salt, password_hash)
             )
-
-        return True, "Registrasi berhasil. Silakan login."
+        return True, "Registrasi berhasil. Silakan login menggunakan akun baru Anda."
 
     except sqlite3.IntegrityError:
-        return False, "Username sudah digunakan."
+        return False, "Username sudah digunakan. Silakan pilih username lain."
+    except sqlite3.Error as err:
+        return False, f"Terjadi kesalahan database: {err}"
 
 
 def cek_login(username, password):
-    with koneksi_db() as conn:
-        user = conn.execute(
-            "SELECT id, username, salt, password_hash "
-            "FROM users WHERE username = ?",
-            (username.strip(),)
-        ).fetchone()
+    try:
+        with koneksi_db() as conn:
+            user = conn.execute(
+                "SELECT id, username, salt, password_hash "
+                "FROM users WHERE username = ?",
+                (username.strip(),)
+            ).fetchone()
 
-    if user is None:
+        if user is None:
+            return None
+
+        hash_input = buat_hash(password, user[2])
+
+        if secrets.compare_digest(hash_input, user[3]):
+            return {"id": user[0], "username": user[1]}
+
         return None
-
-    hash_input = buat_hash(password, user[2])
-
-    if secrets.compare_digest(hash_input, user[3]):
-        return {"id": user[0], "username": user[1]}
-
-    return None
+    except sqlite3.Error as err:
+        messagebox.showerror(
+            "Kesalahan Login",
+            f"Gagal memverifikasi akun:\n{err}"
+        )
+        return None
 
 
 def simpan_hasil(user_id, materi, tingkat_kesulitan,
                  skor, benar, total):
-
     tanggal = datetime.now().strftime("%d-%m-%Y %H:%M:%S")
 
-    with koneksi_db() as conn:
-        conn.execute("""
-            INSERT INTO hasil_kuis
-            (user_id, materi, tingkat_kesulitan,
-             skor, benar, total, tanggal)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id, materi, tingkat_kesulitan,
-            skor, benar, total, tanggal
-        ))
+    try:
+        with koneksi_db() as conn:
+            conn.execute("""
+                INSERT INTO hasil_kuis
+                (user_id, materi, tingkat_kesulitan,
+                 skor, benar, total, tanggal)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, materi, tingkat_kesulitan,
+                skor, benar, total, tanggal
+            ))
+        return True
+    except sqlite3.Error as err:
+        messagebox.showerror(
+            "Gagal Menyimpan",
+            f"Nilai tidak dapat disimpan ke database:\n{err}"
+        )
+        return False
 
 
 def ambil_riwayat(user_id, kata_kunci="", filter_kesulitan="Semua"):
@@ -232,67 +259,87 @@ def ambil_riwayat(user_id, kata_kunci="", filter_kesulitan="Semua"):
 
     query += " ORDER BY id DESC"
 
-    with koneksi_db() as conn:
-        return conn.execute(query, parameter).fetchall()
+    try:
+        with koneksi_db() as conn:
+            return conn.execute(query, parameter).fetchall()
+    except sqlite3.Error:
+        return []
 
 
 def ambil_leaderboard(limit=10):
-    with koneksi_db() as conn:
-        return conn.execute("""
-            SELECT u.username,
-                   h.materi,
-                   h.tingkat_kesulitan,
-                   MAX(h.skor) AS skor_terbaik,
-                   h.tanggal
-            FROM hasil_kuis h
-            JOIN users u ON h.user_id = u.id
-            GROUP BY u.id
-            ORDER BY skor_terbaik DESC, h.id ASC
-            LIMIT ?
-        """, (limit,)).fetchall()
+    try:
+        with koneksi_db() as conn:
+            return conn.execute("""
+                SELECT u.username,
+                       h.materi,
+                       h.tingkat_kesulitan,
+                       MAX(h.skor) AS skor_terbaik,
+                       h.tanggal
+                FROM hasil_kuis h
+                JOIN users u ON h.user_id = u.id
+                GROUP BY u.id
+                ORDER BY skor_terbaik DESC, h.id ASC
+                LIMIT ?
+            """, (limit,)).fetchall()
+    except sqlite3.Error:
+        return []
 
 
 def ambil_statistik(user_id):
-    with koneksi_db() as conn:
-        ringkasan = conn.execute("""
-            SELECT COUNT(*),
-                   COALESCE(AVG(skor), 0),
-                   COALESCE(MAX(skor), 0),
-                   COALESCE(MIN(skor), 0),
-                   COALESCE(SUM(benar), 0),
-                   COALESCE(SUM(total), 0)
-            FROM hasil_kuis
-            WHERE user_id = ?
-        """, (user_id,)).fetchone()
-
-        perkembangan = conn.execute("""
-            SELECT materi, tingkat_kesulitan, skor, tanggal
-            FROM hasil_kuis
-            WHERE user_id = ?
-            ORDER BY id ASC
-        """, (user_id,)).fetchall()
-
-        per_materi = conn.execute("""
-            SELECT materi,
-                   COUNT(*) AS jumlah_kuis,
-                   ROUND(AVG(skor), 1) AS rata_rata,
-                   MAX(skor) AS tertinggi
-            FROM hasil_kuis
-            WHERE user_id = ?
-            GROUP BY materi
-            ORDER BY rata_rata DESC
-        """, (user_id,)).fetchall()
-
-    return {
-        "total_kuis": ringkasan[0],
-        "rata_rata": round(ringkasan[1], 1),
-        "tertinggi": ringkasan[2],
-        "terendah": ringkasan[3],
-        "total_benar": ringkasan[4],
-        "total_soal": ringkasan[5],
-        "perkembangan": perkembangan,
-        "per_materi": per_materi
+    kosong = {
+        "total_kuis": 0,
+        "rata_rata": 0.0,
+        "tertinggi": 0,
+        "terendah": 0,
+        "total_benar": 0,
+        "total_soal": 0,
+        "perkembangan": [],
+        "per_materi": []
     }
+
+    try:
+        with koneksi_db() as conn:
+            ringkasan = conn.execute("""
+                SELECT COUNT(*),
+                       COALESCE(AVG(skor), 0),
+                       COALESCE(MAX(skor), 0),
+                       COALESCE(MIN(skor), 0),
+                       COALESCE(SUM(benar), 0),
+                       COALESCE(SUM(total), 0)
+                FROM hasil_kuis
+                WHERE user_id = ?
+            """, (user_id,)).fetchone()
+
+            perkembangan = conn.execute("""
+                SELECT materi, tingkat_kesulitan, skor, tanggal
+                FROM hasil_kuis
+                WHERE user_id = ?
+                ORDER BY id ASC
+            """, (user_id,)).fetchall()
+
+            per_materi = conn.execute("""
+                SELECT materi,
+                       COUNT(*) AS jumlah_kuis,
+                       ROUND(AVG(skor), 1) AS rata_rata,
+                       MAX(skor) AS tertinggi
+                FROM hasil_kuis
+                WHERE user_id = ?
+                GROUP BY materi
+                ORDER BY rata_rata DESC
+            """, (user_id,)).fetchall()
+
+        return {
+            "total_kuis": ringkasan[0],
+            "rata_rata": round(ringkasan[1], 1),
+            "tertinggi": ringkasan[2],
+            "terendah": ringkasan[3],
+            "total_benar": ringkasan[4],
+            "total_soal": ringkasan[5],
+            "perkembangan": perkembangan,
+            "per_materi": per_materi
+        }
+    except sqlite3.Error:
+        return kosong
 
 
 # =====================================================
@@ -303,9 +350,9 @@ class SmartQuiz:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("SmartQuiz - Kuis Pembelajaran")
-        self.root.geometry("760x620")
-        self.root.minsize(640, 520)
+        self.root.title("SmartQuiz - Aplikasi Kuis Pembelajaran")
+        self.root.geometry("780x640")
+        self.root.minsize(660, 540)
 
         self.user = None
         self.materi = None
@@ -316,34 +363,51 @@ class SmartQuiz:
         self.jawaban_benar = 0
         self.jawaban_peserta = []
 
-        # Variabel timer
+        # Variabel timer & status kuis
         self.waktu_tersisa = WAKTU_KUIS
         self.timer_id = None
         self.label_timer = None
+        self.kuis_berjalan = False
         self.kuis_selesai = False
         self.waktu_habis = False
 
         self.style = ttk.Style()
-
         try:
             self.style.theme_use("clam")
         except tk.TclError:
             pass
 
+        self.style.configure("Judul.TLabel", font=("Arial", 19, "bold"))
+        self.style.configure("Subjudul.TLabel", font=("Arial", 11))
+        self.style.configure("Aksen.TButton", font=("Arial", 10, "bold"))
+
+        self.root.protocol("WM_DELETE_WINDOW", self.konfirmasi_tutup)
         self.tampilkan_login()
+
+    def konfirmasi_tutup(self):
+        if self.kuis_berjalan and not self.kuis_selesai:
+            yakin = messagebox.askyesno(
+                "Konfirmasi Keluar",
+                "Kuis sedang berlangsung. Jika keluar sekarang, progres kuis tidak akan tersimpan.\n\nYakin ingin menutup aplikasi?"
+            )
+            if not yakin:
+                return
+
+        if self.timer_id is not None:
+            self.root.after_cancel(self.timer_id)
+        self.root.destroy()
 
     def bersihkan(self):
         for widget in self.root.winfo_children():
             widget.destroy()
-
         self.label_timer = None
 
     def buat_judul(self, induk, teks):
         ttk.Label(
             induk,
             text=teks,
-            font=("Arial", 20, "bold")
-        ).pack(pady=(15, 12))
+            style="Judul.TLabel"
+        ).pack(pady=(12, 10))
 
     # -------------------------------------------------
     # LOGIN DAN REGISTRASI
@@ -351,6 +415,7 @@ class SmartQuiz:
 
     def tampilkan_login(self):
         self.bersihkan()
+        self.kuis_berjalan = False
 
         frame = ttk.Frame(self.root, padding=30)
         frame.pack(expand=True)
@@ -359,29 +424,31 @@ class SmartQuiz:
 
         ttk.Label(
             frame,
-            text="Aplikasi Kuis dan Latihan Soal TKJ & Python"
-        ).pack(pady=(0, 20))
+            text="Aplikasi Kuis & Latihan Soal Dasar Python dan TKJ",
+            style="Subjudul.TLabel"
+        ).pack(pady=(0, 18))
 
-        ttk.Label(frame, text="Username").pack(anchor="w")
+        kotak_form = ttk.LabelFrame(frame, text="Masuk atau Daftar Akun", padding=20)
+        kotak_form.pack(fill="x")
 
-        self.entry_username = ttk.Entry(frame, width=35)
+        ttk.Label(kotak_form, text="Username (3–20 karakter, tanpa spasi)").pack(anchor="w")
+        self.entry_username = ttk.Entry(kotak_form, width=38)
         self.entry_username.pack(pady=(4, 12))
+        self.entry_username.focus()
 
-        ttk.Label(frame, text="Password").pack(anchor="w")
-
-        self.entry_password = ttk.Entry(
-            frame, width=35, show="*"
-        )
+        ttk.Label(kotak_form, text="Password (minimal 6 karakter)").pack(anchor="w")
+        self.entry_password = ttk.Entry(kotak_form, width=38, show="*")
         self.entry_password.pack(pady=(4, 16))
 
         ttk.Button(
-            frame,
+            kotak_form,
             text="Login",
+            style="Aksen.TButton",
             command=self.proses_login
         ).pack(fill="x", pady=4)
 
         ttk.Button(
-            frame,
+            kotak_form,
             text="Daftar Akun Baru",
             command=self.proses_daftar
         ).pack(fill="x", pady=4)
@@ -393,17 +460,18 @@ class SmartQuiz:
 
         ttk.Label(
             frame,
-            text="Buat akun terlebih dahulu jika belum memiliki akun."
-        ).pack(pady=(12, 0))
+            text="Petunjuk: Isi username dan password lalu klik 'Daftar Akun Baru' jika belum memiliki akun.",
+            font=("Arial", 9, "italic")
+        ).pack(pady=(14, 0))
 
     def proses_login(self):
-        username = self.entry_username.get()
+        username = self.entry_username.get().strip()
         password = self.entry_password.get()
 
-        if not username.strip() or not password:
+        if not username or not password:
             messagebox.showwarning(
-                "Peringatan",
-                "Username dan password harus diisi."
+                "Validasi Input",
+                "Username dan password tidak boleh kosong."
             )
             return
 
@@ -412,7 +480,7 @@ class SmartQuiz:
         if user is None:
             messagebox.showerror(
                 "Login Gagal",
-                "Username atau password salah."
+                "Username tidak ditemukan atau password salah."
             )
             return
 
@@ -423,26 +491,21 @@ class SmartQuiz:
         username = self.entry_username.get()
         password = self.entry_password.get()
 
-        if not username.strip() or not password:
-            messagebox.showwarning(
-                "Peringatan",
-                "Isi username dan password terlebih dahulu."
-            )
-            return
-
         berhasil, pesan = daftar_user(username, password)
 
         if berhasil:
-            messagebox.showinfo("Registrasi", pesan)
+            messagebox.showinfo("Registrasi Berhasil", pesan)
+            self.entry_password.delete(0, "end")
         else:
             messagebox.showerror("Registrasi Gagal", pesan)
 
     # -------------------------------------------------
-    # MENU UTAMA
+    # MENU UTAMA & PETUNJUK PENGGUNAAN
     # -------------------------------------------------
 
     def tampilkan_menu(self):
         self.bersihkan()
+        self.kuis_berjalan = False
 
         frame = ttk.Frame(self.root, padding=25)
         frame.pack(fill="both", expand=True)
@@ -452,84 +515,131 @@ class SmartQuiz:
         ttk.Label(
             frame,
             text=f"Selamat datang, {self.user['username']}!",
-            font=("Arial", 12)
-        ).pack(pady=5)
+            font=("Arial", 12, "bold")
+        ).pack(pady=(0, 12))
 
-        ttk.Label(
+        kotak_pengaturan = ttk.LabelFrame(
             frame,
-            text="Pilih materi latihan:"
-        ).pack(pady=(15, 5))
+            text="Pengaturan Kuis",
+            padding=15
+        )
+        kotak_pengaturan.pack(fill="x", pady=(0, 12))
 
+        ttk.Label(kotak_pengaturan, text="Pilih Materi Latihan:").pack(anchor="w")
         self.pilihan_materi = ttk.Combobox(
-            frame,
+            kotak_pengaturan,
             values=list(BANK_SOAL.keys()),
             state="readonly",
-            width=35
+            width=40
         )
         self.pilihan_materi.current(0)
-        self.pilihan_materi.pack(pady=5)
+        self.pilihan_materi.pack(fill="x", pady=(4, 10))
 
-        ttk.Label(
-            frame,
-            text="Pilih tingkat kesulitan:"
-        ).pack(pady=(12, 5))
-
+        ttk.Label(kotak_pengaturan, text="Pilih Tingkat Kesulitan:").pack(anchor="w")
         self.pilihan_kesulitan = ttk.Combobox(
-            frame,
+            kotak_pengaturan,
             values=["Mudah", "Sedang", "Sulit"],
             state="readonly",
-            width=35
+            width=40
         )
         self.pilihan_kesulitan.current(0)
-        self.pilihan_kesulitan.pack(pady=5)
+        self.pilihan_kesulitan.pack(fill="x", pady=(4, 8))
 
         ttk.Label(
-            frame,
-            text="Mudah: konsep dasar | Sedang: penerapan | Sulit: analisis",
-            wraplength=520,
-            justify="center"
-        ).pack(pady=8)
+            kotak_pengaturan,
+            text="Keterangan: Mudah (konsep dasar) | Sedang (penerapan) | Sulit (analisis) — Waktu: 15 menit (10 soal).",
+            font=("Arial", 9, "italic"),
+            wraplength=650
+        ).pack(anchor="w", pady=(2, 0))
 
         ttk.Button(
             frame,
             text="Mulai Kuis (10 Soal)",
+            style="Aksen.TButton",
             command=self.mulai_kuis
-        ).pack(fill="x", pady=(12, 5))
+        ).pack(fill="x", pady=(6, 5))
 
         ttk.Button(
             frame,
             text="Statistik Perkembangan Belajar",
             command=self.tampilkan_statistik
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frame,
             text="Lihat Riwayat Nilai",
             command=self.tampilkan_riwayat
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frame,
             text="Leaderboard (Top 10)",
             command=self.tampilkan_leaderboard
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
+
+        ttk.Button(
+            frame,
+            text="Petunjuk Penggunaan",
+            command=self.tampilkan_petunjuk
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frame,
             text="Logout",
             command=self.logout
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=(10, 4))
 
-        ttk.Label(
+    def tampilkan_petunjuk(self):
+        self.bersihkan()
+
+        frame = ttk.Frame(self.root, padding=20)
+        frame.pack(fill="both", expand=True)
+
+        self.buat_judul(frame, "Petunjuk Penggunaan SmartQuiz")
+
+        area = tk.Text(
             frame,
-            text="Nilai dan riwayat tersimpan di database SQLite."
-        ).pack(pady=10)
+            wrap="word",
+            font=("Arial", 10),
+            padx=12,
+            pady=12,
+            height=18
+        )
+        area.pack(fill="both", expand=True)
+
+        panduan = (
+            "1. MEMULAI KUIS\n"
+            "   - Pilih materi (Dasar Python atau TKJ / Jaringan Komputer) dan tingkat kesulitan (Mudah, Sedang, Sulit).\n"
+            "   - Setiap sesi terdiri dari 10 soal pilihan ganda yang diacak otomatis.\n\n"
+            "2. ATURAN TIMER & PENILAIAN\n"
+            "   - Batas waktu pengerjaan adalah 15 menit (00:15:00). Timer akan berwarna merah jika sisa waktu kurang dari 2 menit.\n"
+            "   - Jika waktu habis, kuis otomatis selesai dan soal yang belum dijawab dianggap kosong.\n"
+            "   - Nilai akhir dihitung dalam skala 0–100 dan langsung tersimpan ke database.\n\n"
+            "3. PEMBAHASAN & RIWAYAT NILAI\n"
+            "   - Setelah kuis selesai, klik 'Lihat Pembahasan Jawaban' untuk mengecek jawaban benar dan salah.\n"
+            "   - Di menu 'Lihat Riwayat Nilai', Anda dapat mencari riwayat berdasarkan nama materi dan menyaringnya berdasarkan tingkat kesulitan.\n\n"
+            "4. STATISTIK & LEADERBOARD\n"
+            "   - Menu 'Statistik Perkembangan Belajar' menampilkan ringkasan skor, akurasi, grafik perkembangan 10 kuis terakhir, serta rata-rata tiap materi.\n"
+            "   - Menu 'Leaderboard' menampilkan 10 pengguna dengan nilai tertinggi."
+        )
+        area.insert("1.0", panduan)
+        area.config(state="disabled")
+
+        bagian_bawah = ttk.Frame(self.root, padding=10)
+        bagian_bawah.pack(fill="x")
+
+        ttk.Button(
+            bagian_bawah,
+            text="Kembali ke Menu",
+            command=self.tampilkan_menu
+        ).pack()
 
     def logout(self):
         if self.timer_id is not None:
             self.root.after_cancel(self.timer_id)
             self.timer_id = None
 
+        self.kuis_berjalan = False
         self.user = None
         self.tampilkan_login()
 
@@ -541,9 +651,14 @@ class SmartQuiz:
         self.materi = self.pilihan_materi.get()
         self.tingkat_kesulitan = self.pilihan_kesulitan.get()
 
-        kumpulan_soal = BANK_SOAL[self.materi][
-            self.tingkat_kesulitan
-        ]
+        if self.materi not in BANK_SOAL or self.tingkat_kesulitan not in BANK_SOAL[self.materi]:
+            messagebox.showerror(
+                "Validasi Kategori",
+                "Kategori materi atau tingkat kesulitan tidak valid."
+            )
+            return
+
+        kumpulan_soal = BANK_SOAL[self.materi][self.tingkat_kesulitan]
 
         if len(kumpulan_soal) < JUMLAH_SOAL:
             messagebox.showerror(
@@ -552,11 +667,7 @@ class SmartQuiz:
             )
             return
 
-        self.daftar_soal = random.sample(
-            kumpulan_soal,
-            JUMLAH_SOAL
-        )
-
+        self.daftar_soal = random.sample(kumpulan_soal, JUMLAH_SOAL)
         self.indeks = 0
         self.jawaban_benar = 0
         self.jawaban_peserta = []
@@ -566,15 +677,12 @@ class SmartQuiz:
 
         self.waktu_tersisa = WAKTU_KUIS
         self.timer_id = None
+        self.kuis_berjalan = True
         self.kuis_selesai = False
         self.waktu_habis = False
 
         self.tampilkan_soal()
-
-        self.timer_id = self.root.after(
-            1000,
-            self.hitung_mundur
-        )
+        self.timer_id = self.root.after(1000, self.hitung_mundur)
 
     def hitung_mundur(self):
         if self.kuis_selesai:
@@ -582,34 +690,23 @@ class SmartQuiz:
 
         if self.waktu_tersisa <= 0:
             self.waktu_habis = True
-
             while len(self.jawaban_peserta) < JUMLAH_SOAL:
                 self.jawaban_peserta.append("")
-
             self.selesaikan_kuis()
             return
 
-        menit, detik = divmod(
-            self.waktu_tersisa,
-            60
-        )
-
-        teks_waktu = (
-            f"Sisa Waktu: {menit:02d}:{detik:02d}"
-        )
+        menit, detik = divmod(self.waktu_tersisa, 60)
+        teks_waktu = f"Sisa Waktu: {menit:02d}:{detik:02d}"
 
         if self.label_timer is not None:
             try:
-                self.label_timer.config(text=teks_waktu)
+                warna = "red" if self.waktu_tersisa <= 120 else "#1f6aa5"
+                self.label_timer.config(text=teks_waktu, foreground=warna)
             except tk.TclError:
                 pass
 
         self.waktu_tersisa -= 1
-
-        self.timer_id = self.root.after(
-            1000,
-            self.hitung_mundur
-        )
+        self.timer_id = self.root.after(1000, self.hitung_mundur)
 
     def tampilkan_soal(self):
         self.bersihkan()
@@ -619,63 +716,83 @@ class SmartQuiz:
         frame = ttk.Frame(self.root, padding=25)
         frame.pack(fill="both", expand=True)
 
-        ttk.Label(
-            frame,
-            text=self.materi,
-            font=("Arial", 15, "bold")
-        ).pack(anchor="w", pady=(0, 10))
+        header = ttk.Frame(frame)
+        header.pack(fill="x", pady=(0, 12))
 
         ttk.Label(
-            frame,
-            text=f"Tingkat Kesulitan: {self.tingkat_kesulitan}",
-            font=("Arial", 10, "italic")
-        ).pack(anchor="w", pady=(0, 8))
+            header,
+            text=f"{self.materi} ({self.tingkat_kesulitan})",
+            font=("Arial", 14, "bold")
+        ).pack(side="left")
 
-        menit, detik = divmod(
-            self.waktu_tersisa,
-            60
-        )
-
+        menit, detik = divmod(self.waktu_tersisa, 60)
+        warna_awal = "red" if self.waktu_tersisa <= 120 else "#1f6aa5"
         self.label_timer = ttk.Label(
-            frame,
+            header,
             text=f"Sisa Waktu: {menit:02d}:{detik:02d}",
-            font=("Arial", 12, "bold")
+            font=("Arial", 12, "bold"),
+            foreground=warna_awal
         )
-        self.label_timer.pack(anchor="e", pady=5)
+        self.label_timer.pack(side="right")
 
         ttk.Label(
             frame,
             text=f"Soal {self.indeks + 1} dari {JUMLAH_SOAL}",
-            font=("Arial", 11)
-        ).pack(anchor="w")
+            font=("Arial", 11, "italic")
+        ).pack(anchor="w", pady=(0, 10))
+
+        kotak_soal = ttk.LabelFrame(frame, text="Pertanyaan", padding=18)
+        kotak_soal.pack(fill="both", expand=True)
 
         ttk.Label(
-            frame,
+            kotak_soal,
             text=soal["soal"],
             font=("Arial", 13),
             wraplength=660,
             justify="left"
-        ).pack(anchor="w", pady=(25, 20))
+        ).pack(anchor="w", pady=(4, 18))
 
         self.pilihan_jawaban = tk.StringVar(value="")
 
         for opsi in soal["opsi"]:
             ttk.Radiobutton(
-                frame,
+                kotak_soal,
                 text=opsi,
                 value=opsi,
                 variable=self.pilihan_jawaban
             ).pack(anchor="w", pady=7)
 
+        navigasi = ttk.Frame(frame)
+        navigasi.pack(fill="x", pady=(18, 0))
+
         ttk.Button(
-            frame,
+            navigasi,
+            text="Batalkan Kuis",
+            command=self.batal_kuis
+        ).pack(side="left")
+
+        ttk.Button(
+            navigasi,
             text=(
                 "Soal Berikutnya"
                 if self.indeks < JUMLAH_SOAL - 1
                 else "Selesaikan Kuis"
             ),
+            style="Aksen.TButton",
             command=self.proses_jawaban
-        ).pack(anchor="e", pady=(25, 5))
+        ).pack(side="right")
+
+    def batal_kuis(self):
+        yakin = messagebox.askyesno(
+            "Batalkan Kuis",
+            "Yakin ingin membatalkan kuis ini dan kembali ke Menu Utama?"
+        )
+        if yakin:
+            if self.timer_id is not None:
+                self.root.after_cancel(self.timer_id)
+                self.timer_id = None
+            self.kuis_berjalan = False
+            self.tampilkan_menu()
 
     def proses_jawaban(self):
         if self.kuis_selesai:
@@ -686,12 +803,11 @@ class SmartQuiz:
         if not pilihan:
             messagebox.showwarning(
                 "Pilih Jawaban",
-                "Silakan pilih salah satu jawaban."
+                "Silakan pilih salah satu jawaban sebelum melanjutkan."
             )
             return
 
         soal = self.daftar_soal[self.indeks]
-
         self.jawaban_peserta.append(pilihan)
 
         if pilihan == soal["jawaban"]:
@@ -708,14 +824,13 @@ class SmartQuiz:
             return
 
         self.kuis_selesai = True
+        self.kuis_berjalan = False
 
         if self.timer_id is not None:
             self.root.after_cancel(self.timer_id)
             self.timer_id = None
 
-        skor = round(
-            self.jawaban_benar / JUMLAH_SOAL * 100
-        )
+        skor = round(self.jawaban_benar / JUMLAH_SOAL * 100)
 
         simpan_hasil(
             self.user["id"],
@@ -729,7 +844,7 @@ class SmartQuiz:
         self.tampilkan_hasil(skor)
 
     # -------------------------------------------------
-    # HASIL KUIS
+    # HASIL KUIS & PEMBAHASAN
     # -------------------------------------------------
 
     def tampilkan_hasil(self, skor):
@@ -740,71 +855,65 @@ class SmartQuiz:
 
         self.buat_judul(frame, "Kuis Selesai!")
 
-        ttk.Label(
-            frame,
-            text=f"Materi: {self.materi}",
-            font=("Arial", 12)
-        ).pack(pady=5)
-
-        ttk.Label(
-            frame,
-            text=f"Tingkat Kesulitan: {self.tingkat_kesulitan}",
-            font=("Arial", 11)
-        ).pack(pady=3)
-
         if self.waktu_habis:
             ttk.Label(
                 frame,
                 text="Waktu pengerjaan telah habis!",
                 foreground="red",
                 font=("Arial", 11, "bold")
-            ).pack(pady=5)
+            ).pack(pady=4)
+
+        kotak_hasil = ttk.LabelFrame(frame, text="Ringkasan Nilai", padding=20)
+        kotak_hasil.pack(fill="x", pady=10)
 
         ttk.Label(
-            frame,
+            kotak_hasil,
+            text=f"Materi: {self.materi} ({self.tingkat_kesulitan})",
+            font=("Arial", 11)
+        ).pack(pady=3)
+
+        ttk.Label(
+            kotak_hasil,
             text=f"Nilai Anda: {skor}",
-            font=("Arial", 24, "bold")
-        ).pack(pady=12)
+            font=("Arial", 24, "bold"),
+            foreground="#1f6aa5"
+        ).pack(pady=10)
 
         ttk.Label(
-            frame,
-            text=f"Jawaban benar: {self.jawaban_benar} dari {JUMLAH_SOAL}"
-        ).pack(pady=5)
-
-        ttk.Label(
-            frame,
-            text=f"Jawaban salah: {JUMLAH_SOAL - self.jawaban_benar}"
-        ).pack(pady=5)
+            kotak_hasil,
+            text=f"Jawaban benar: {self.jawaban_benar} dari {JUMLAH_SOAL} | Jawaban salah: {JUMLAH_SOAL - self.jawaban_benar}"
+        ).pack(pady=3)
 
         ttk.Button(
             frame,
             text="Lihat Pembahasan Jawaban",
+            style="Aksen.TButton",
             command=self.tampilkan_pembahasan
-        ).pack(fill="x", pady=(15, 5))
+        ).pack(fill="x", pady=(12, 5))
 
         ttk.Button(
             frame,
             text="Lihat Statistik Perkembangan",
             command=self.tampilkan_statistik
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frame,
             text="Lihat Leaderboard",
             command=self.tampilkan_leaderboard
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frame,
             text="Lihat Riwayat Nilai",
             command=self.tampilkan_riwayat
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
 
         ttk.Button(
             frame,
             text="Kembali ke Menu",
             command=self.tampilkan_menu
-        ).pack(fill="x", pady=5)
+        ).pack(fill="x", pady=4)
 
     def tampilkan_pembahasan(self):
         self.bersihkan()
@@ -818,41 +927,37 @@ class SmartQuiz:
             frame,
             wrap="word",
             font=("Arial", 10),
+            padx=10,
+            pady=10,
             width=75,
             height=18
         )
         area.pack(fill="both", expand=True)
 
-        for nomor, soal in enumerate(
-            self.daftar_soal,
-            start=1
-        ):
+        area.tag_configure("benar", foreground="#1b7a34", font=("Arial", 10, "bold"))
+        area.tag_configure("salah", foreground="#c62828", font=("Arial", 10, "bold"))
+        area.tag_configure("kosong", foreground="#ef6c00", font=("Arial", 10, "bold"))
+
+        for nomor, soal in enumerate(self.daftar_soal, start=1):
             pilihan = self.jawaban_peserta[nomor - 1]
 
             if pilihan == "":
                 status = "BELUM DIJAWAB"
                 teks_pilihan = "Tidak dijawab"
+                tag_status = "kosong"
             elif pilihan == soal["jawaban"]:
                 status = "BENAR"
                 teks_pilihan = pilihan
+                tag_status = "benar"
             else:
                 status = "SALAH"
                 teks_pilihan = pilihan
+                tag_status = "salah"
 
-            area.insert(
-                "end",
-                f"{nomor}. {soal['soal']}\n"
-            )
-
-            area.insert(
-                "end",
-                f"Jawaban Anda: {teks_pilihan} ({status})\n"
-            )
-
-            area.insert(
-                "end",
-                f"Jawaban benar: {soal['jawaban']}\n\n"
-            )
+            area.insert("end", f"{nomor}. {soal['soal']}\n")
+            area.insert("end", f"   Jawaban Anda: {teks_pilihan} ")
+            area.insert("end", f"({status})\n", tag_status)
+            area.insert("end", f"   Jawaban benar: {soal['jawaban']}\n\n")
 
         area.config(state="disabled")
 
@@ -860,9 +965,7 @@ class SmartQuiz:
             frame,
             text="Kembali ke Hasil",
             command=lambda: self.tampilkan_hasil(
-                round(
-                    self.jawaban_benar / JUMLAH_SOAL * 100
-                )
+                round(self.jawaban_benar / JUMLAH_SOAL * 100)
             )
         ).pack(pady=10)
 
@@ -894,7 +997,6 @@ class SmartQuiz:
             ).pack(pady=10)
             return
 
-        # Ringkasan Statistik Utama
         frame_ringkasan = ttk.LabelFrame(
             frame,
             text="Ringkasan Pengerjaan Kuis",
@@ -919,18 +1021,13 @@ class SmartQuiz:
             kotak = ttk.Frame(frame_ringkasan)
             kotak.grid(row=0, column=idx, padx=5)
 
-            ttk.Label(
-                kotak,
-                text=judul_item,
-                font=("Arial", 9)
-            ).pack()
+            ttk.Label(kotak, text=judul_item, font=("Arial", 9)).pack()
             ttk.Label(
                 kotak,
                 text=nilai_item,
                 font=("Arial", 14, "bold")
             ).pack(pady=(2, 0))
 
-        # Grafik Garis Perkembangan Nilai
         frame_grafik = ttk.LabelFrame(
             frame,
             text="Grafik Perkembangan Nilai (10 Kuis Terakhir)",
@@ -938,7 +1035,7 @@ class SmartQuiz:
         )
         frame_grafik.pack(fill="x", pady=(0, 12))
 
-        lebar_canvas = 660
+        lebar_canvas = 680
         tinggi_canvas = 170
         canvas = tk.Canvas(
             frame_grafik,
@@ -956,7 +1053,6 @@ class SmartQuiz:
         area_w = lebar_canvas - pad_kiri - pad_kanan
         area_h = tinggi_canvas - pad_atas - pad_bawah
 
-        # Garis bantu horizontal (0, 50, 100)
         for nilai_garis in (0, 50, 100):
             y = pad_atas + area_h - (nilai_garis / 100 * area_h)
             canvas.create_line(
@@ -982,13 +1078,11 @@ class SmartQuiz:
             y = pad_atas + area_h - (skor_item / 100 * area_h)
             koordinat.append((x, y, skor_item, i + 1))
 
-        # Gambar garis penghubung
         for i in range(len(koordinat) - 1):
             x1, y1, _, _ = koordinat[i]
             x2, y2, _, _ = koordinat[i + 1]
             canvas.create_line(x1, y1, x2, y2, fill="#1f6aa5", width=2)
 
-        # Gambar titik & label angka
         for x, y, skor_item, urutan in koordinat:
             canvas.create_oval(
                 x - 4, y - 4, x + 4, y + 4,
@@ -1007,7 +1101,6 @@ class SmartQuiz:
                 fill="#555555"
             )
 
-        # Tabel Statistik per Materi
         frame_materi = ttk.LabelFrame(
             frame,
             text="Statistik per Materi",
@@ -1060,7 +1153,6 @@ class SmartQuiz:
 
         self.buat_judul(frame, "Riwayat Nilai Kuis")
 
-        # Baris Pencarian dan Filter
         frame_filter = ttk.Frame(frame)
         frame_filter.pack(fill="x", pady=(0, 8))
 
@@ -1090,7 +1182,6 @@ class SmartQuiz:
             command=self.reset_filter_riwayat
         ).pack(side="left")
 
-        # Binding pencarian & filter otomatis
         self.entry_cari_riwayat.bind(
             "<KeyRelease>",
             lambda event: self.muat_ulang_riwayat()
@@ -1100,7 +1191,6 @@ class SmartQuiz:
             lambda event: self.muat_ulang_riwayat()
         )
 
-        # Indikator jumlah riwayat
         self.label_status_riwayat = ttk.Label(
             frame,
             text="",
@@ -1108,17 +1198,10 @@ class SmartQuiz:
         )
         self.label_status_riwayat.pack(anchor="w", pady=(0, 6))
 
-        # Tabel Riwayat
         frame_tabel = ttk.Frame(frame)
         frame_tabel.pack(fill="both", expand=True)
 
-        kolom = (
-            "materi",
-            "kesulitan",
-            "skor",
-            "benar",
-            "tanggal"
-        )
+        kolom = ("materi", "kesulitan", "skor", "benar", "tanggal")
 
         self.tabel_riwayat = ttk.Treeview(
             frame_tabel,
@@ -1133,39 +1216,25 @@ class SmartQuiz:
         self.tabel_riwayat.heading("benar", text="Jawaban Benar")
         self.tabel_riwayat.heading("tanggal", text="Tanggal")
 
-        self.tabel_riwayat.column("materi", width=200)
-        self.tabel_riwayat.column("kesulitan", width=90, anchor="center")
-        self.tabel_riwayat.column("skor", width=70, anchor="center")
+        self.tabel_riwayat.column("materi", width=210)
+        self.tabel_riwayat.column("kesulitan", width=95, anchor="center")
+        self.tabel_riwayat.column("skor", width=75, anchor="center")
         self.tabel_riwayat.column("benar", width=120, anchor="center")
-        self.tabel_riwayat.column("tanggal", width=160, anchor="center")
+        self.tabel_riwayat.column("tanggal", width=165, anchor="center")
 
         scrollbar = ttk.Scrollbar(
             frame_tabel,
             orient="vertical",
             command=self.tabel_riwayat.yview
         )
+        self.tabel_riwayat.configure(yscrollcommand=scrollbar.set)
 
-        self.tabel_riwayat.configure(
-            yscrollcommand=scrollbar.set
-        )
-
-        self.tabel_riwayat.pack(
-            side="left",
-            fill="both",
-            expand=True
-        )
-
-        scrollbar.pack(
-            side="right",
-            fill="y"
-        )
+        self.tabel_riwayat.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
 
         self.muat_ulang_riwayat()
 
-        bagian_bawah = ttk.Frame(
-            self.root,
-            padding=10
-        )
+        bagian_bawah = ttk.Frame(self.root, padding=10)
         bagian_bawah.pack(fill="x")
 
         ttk.Button(
@@ -1247,31 +1316,20 @@ class SmartQuiz:
 
         tabel.column("peringkat", width=80, anchor="center")
         tabel.column("username", width=130)
-        tabel.column("materi", width=170)
+        tabel.column("materi", width=180)
         tabel.column("kesulitan", width=90, anchor="center")
-        tabel.column("skor", width=90, anchor="center")
-        tabel.column("tanggal", width=150, anchor="center")
+        tabel.column("skor", width=95, anchor="center")
+        tabel.column("tanggal", width=155, anchor="center")
 
         scrollbar = ttk.Scrollbar(
             frame,
             orient="vertical",
             command=tabel.yview
         )
+        tabel.configure(yscrollcommand=scrollbar.set)
 
-        tabel.configure(
-            yscrollcommand=scrollbar.set
-        )
-
-        tabel.pack(
-            side="left",
-            fill="both",
-            expand=True
-        )
-
-        scrollbar.pack(
-            side="right",
-            fill="y"
-        )
+        tabel.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
 
         data_leaderboard = ambil_leaderboard(10)
 
@@ -1292,10 +1350,7 @@ class SmartQuiz:
                 )
             )
 
-        bagian_bawah = ttk.Frame(
-            self.root,
-            padding=10
-        )
+        bagian_bawah = ttk.Frame(self.root, padding=10)
         bagian_bawah.pack(fill="x")
 
         ttk.Button(
